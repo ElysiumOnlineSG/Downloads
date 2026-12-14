@@ -1,0 +1,91 @@
+name: Publish installer
+
+# How to use (Actions tab > "Publish installer" > Run workflow):
+#  1. Upload the installer .exe into a DRAFT release whose tag is "upload"
+#     (drafts are hidden from the public), OR put a direct download link in "source_url".
+#  2. Run this workflow with the version number, e.g. 0.3.6.
+# The public release is then created by github-actions, and the "upload" draft is removed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Game version, e.g. 0.3.6"
+        required: true
+      source_url:
+        description: "Optional direct link to the installer (leave empty to use the 'upload' draft)"
+        required: false
+        default: ""
+      notes:
+        description: "Optional extra text for the release page"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-installer
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      VERSION: ${{ inputs.version }}
+      SOURCE_URL: ${{ inputs.source_url }}
+      NOTES: ${{ inputs.notes }}
+    steps:
+      - name: Check version text
+        run: |
+          if ! [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]]; then
+            echo "Version must look like 0.3.6"; exit 1
+          fi
+          if gh release view "v$VERSION" -R "$REPO" >/dev/null 2>&1; then
+            echo "Release v$VERSION already exists. Delete it first if you want to replace it."; exit 1
+          fi
+
+      - name: Get the installer
+        run: |
+          mkdir -p dl
+          ASSET="ElysiumOnlineSG_Setup_v${VERSION}.exe"
+          if [ -n "$SOURCE_URL" ]; then
+            curl -fL --retry 5 --retry-delay 10 -o "dl/$ASSET" "$SOURCE_URL"
+          else
+            gh release download upload -R "$REPO" --pattern '*.exe' --dir dl_raw
+            n=$(ls dl_raw/*.exe | wc -l)
+            if [ "$n" != "1" ]; then echo "The 'upload' draft must hold exactly one .exe (found $n)"; exit 1; fi
+            mv dl_raw/*.exe "dl/$ASSET"
+          fi
+          size=$(stat -c%s "dl/$ASSET")
+          if [ "$size" -lt 10000000 ]; then echo "File is too small ($size bytes), probably not the installer"; exit 1; fi
+          if [ "$size" -ge 2147483648 ]; then echo "File is 2 GB or more; GitHub will not accept it"; exit 1; fi
+          if [ "$(head -c2 "dl/$ASSET")" != "MZ" ]; then echo "File is not a Windows program"; exit 1; fi
+          echo "ASSET=$ASSET" >> "$GITHUB_ENV"
+          echo "SIZE_MB=$(( size / 1048576 ))" >> "$GITHUB_ENV"
+          echo "SHA256=$(sha256sum "dl/$ASSET" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
+      - name: Create the public release
+        run: |
+          {
+            echo "## Elysium Online SG v${VERSION} - Windows installer"
+            echo
+            echo "Download **${ASSET}** below (${SIZE_MB} MB), run it, then start the game with **ElysiumLauncher.exe**."
+            echo "The launcher keeps the game up to date after that."
+            echo
+            if [ -n "$NOTES" ]; then echo "$NOTES"; echo; fi
+            echo "Website: https://elysiumonline.sg"
+            echo
+            echo "SHA-256: \`${SHA256}\`"
+          } > notes.md
+          gh release create "v$VERSION" "dl/$ASSET" -R "$REPO" \
+            --title "Elysium Online SG v$VERSION" --notes-file notes.md --latest
+
+      - name: Remove the upload draft
+        if: inputs.source_url == ''
+        run: gh release delete upload -R "$REPO" --yes --cleanup-tag || true
+
+      - name: Show the download link
+        run: echo "https://github.com/$REPO/releases/download/v$VERSION/$ASSET"
